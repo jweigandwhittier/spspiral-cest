@@ -39,7 +39,7 @@ system = pp.opts.Opts(
     rf_dead_time = 100e-6,
     adc_dead_time = 20e-6, 
     adc_raster_time = 10e-6,
-    B0 = 3.00
+    B0 = 2.89 # Wish I'd know this earlier! 
     )
 
 # GE 3T 
@@ -62,23 +62,23 @@ system_ge = pp.opts.Opts(
 # Sequence flags
 # ========================================== #
 # Flags for sequence writing
-FLAG_GE = False # Write sequence for GE?
+FLAG_GE = True # Write sequence for GE?
 FLAG_SIM = False # Also write a sequence for simulation with BMCTool?
 
 # ZSPEC: when True, ONLY the ZSPEC offsets are written (the offsets_ppm
 # loop below is skipped entirely). On Siemens this is ONE combined
 # sequence sweeping zspec_offsets_ppm with a recovery delay dropped
 # between offsets. On GE this is a SEPARATE .seq file per zspec_offsets_ppm.
-FLAG_ZSPEC = True
+FLAG_ZSPEC = False
 
 # Site selection - drives conversion wait params + deployment locations, see prep_pge2.py
-SITE = "berkeley" # "site1" or "site2", edit this for your own sites (see prep_pge2_example.py)
+SITE = "cb3t" # "site1" or "site2", edit this for your own sites (see prep_pge2_example.py)
 FLAG_DEPLOY = True # Also generate/run the pge2 deploy script?
 
 # SPSP pulse flags
-FLAG_SPSP = True # Use SPSP pulses?
+FLAG_SPSP = False # Use SPSP pulses?
 FLAG_GENERIC = True # If using SPSP pulses, use generic pulse?
-FLAG_SPSP_EXC = True # SPSP for excitation with lipid suppression?
+FLAG_SPSP_EXC = False # SPSP for excitation with lipid suppression?
 FLAG_SPSP_EXC_VERIFY = True # Bloch-sim check of the SPSP excitation (prints report)
 FLAG_SPSP_EXC_VERIFY_PLOT = True # Also show the verification plot (independent of FLAG_PLOT)
 
@@ -195,7 +195,7 @@ adc_dwell = 10e-6 # Hardcode this to preserve readout bandwidth (BWPP --> SNR)
 rf_spoiling_inc = 117 # [deg]
 
 # SPSP excitation parameters (used if FLAG_SPSP_EXC, or as TE reference if FLAG_ADJUST_TE)
-spsp_exc_mode = 'slr' # 'binomial' (LS/SLR envelope, plateau-only RF) or 'binomial' (1-2-1, VERSE, ~3.4 ms)
+spsp_exc_mode = 'binomial' # 'slr' (LS/SLR envelope, plateau-only RF) or 'binomial' (1-2-1, VERSE, ~3.4 ms)
 # None -> mode default (see spsp_exc._MODE_DEFAULTS). Explicit values override the mode.
 spsp_exc_tbw = None # Spatial sub-pulse TBW (slr 2.0, binomial 3.5)
 spsp_exc_n_sub = None # Number of sub-pulses (slr 7, binomial 3)
@@ -265,11 +265,11 @@ if FLAG_SPSP_EXC or FLAG_ADJUST_TE:
         system_exc,
         flip_angle = np.deg2rad(flip_angle),
         slice_thickness = slice_thickness,
-        tbw = None,
-        n_sub = None,
+        tbw = spsp_exc_tbw,
+        n_sub = spsp_exc_n_sub,
         fat_ppm = spsp_exc_fat_ppm,
-        pb_hw = None,
-        sb_hw = None,
+        pb_hw = spsp_exc_pb_hw,
+        sb_hw = spsp_exc_sb_hw,
         slice_offset = spsp_exc_slice_offset,
         mode = spsp_exc_mode)
     print(f"SPSP excitation ({spsp_exc_info.mode}, {spsp_exc_info.n_sub} sub-pulses, TBW {spsp_exc_info.tbw:.1f}): T_s {spsp_exc_info.T_s*1e3:.3f} ms, "

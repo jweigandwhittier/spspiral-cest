@@ -24,3 +24,9 @@
 !/gifs/MID0004*
 
 utils/.pge2_state.json
+
+# pge3: site-specific config and generated output
+/pge3/sites.conf
+/pge3/test_out/
+/pge3/check/
+/pge3/sequences/

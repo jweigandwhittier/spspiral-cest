@@ -11,8 +11,8 @@ from utils import extract_raw
 # Recon variables
 # ========================================== #
 # Filenames
-DATA_FN = "/Volumes/JWW-BIC/Mark/meas_MID00220_FID55603_tematch_neg2.dat"
-SEQ_FN = "/Volumes/JWW-BIC/Mark/continuous_spiral_gauss_75p0_ppm_spspexc_binom.seq"
+DATA_FN = "data/raw/ge/Exam3924_Anon/Series16/ScanArchive_415MB3T_20261106_114338134_Mute.h5"
+SEQ_FN = "data/raw/ge/Exam3924_Anon/continuous_spiral_gauss_75p0_ppm_spspexc_ge.seq"
 
 # Plotting flags
 PLOT_BURNIN_FIT = True
@@ -57,11 +57,52 @@ n_total_acq, n_coils, n_samples = ksp.shape
 # Extract sequence (parameters + trajectory)
 seq = extract_raw.load_seq(SEQ_FN)
 defs = seq.definitions
-k_traj_adc, _, _, _, t_adc = seq.calculate_kspace(trajectory_delay=0)
+k_traj_adc, _, _, _, t_adc = seq.calculate_kspace(trajectory_delay=10e-6)
 
 # Get TR and frequency
 tr = defs['TR']
 fs = 1 / tr
+
+# --- Drop the empty GE readout and the pislquant calibration TRs -------------
+# Raw layout (readout axis):
+#   GE:      [1 empty view (viewNum 0, never filled)] [pislquant calib TRs] [N_TRs main] [...]
+#   Siemens: [N_TRs main]                              (pislquant = 0)
+# Everything downstream (navigator, burn-in, PCA, gating, trajectory, recon) runs on
+# the main train only, so readout index i always means main-train TR i.
+n_trs = int(defs['N_TRs'])
+n_extra = 1 if vendor == 'ge' else 0  # Raw ksp is one TR longer than the .seq file on GE only
+pislquant = int(defs.get('pislquant', 0))  # 0 for Siemens, set explicitly for GE
+main_start = n_extra + pislquant
+assert n_total_acq >= main_start + n_trs, (
+    f"ksp has {n_total_acq} TRs, but main_start ({main_start}) + N_TRs ({n_trs}) "
+    f"= {main_start + n_trs} exceeds that -- check n_extra/pislquant against "
+    f"this file's actual layout before trusting the slicing below."
+)
+
+def _empty_readouts(k):
+    """Indices of readouts that are exactly zero on every coil/sample (never filled)."""
+    return np.flatnonzero(~np.any(k.reshape(k.shape[0], -1) != 0, axis=1))
+
+if n_extra and len(_empty_readouts(ksp[:n_extra])) != n_extra:
+    print(f"WARNING: expected the first {n_extra} GE readout(s) to be empty, but they contain "
+          f"data -- the extra view may not be at the start of this file.")
+
+ksp_raw = ksp  # full acquisition, kept for debugging only
+ksp = ksp_raw[main_start:main_start + n_trs]
+
+empty_main = _empty_readouts(ksp)
+if len(empty_main):
+    print(f"WARNING: {len(empty_main)} empty readout(s) inside the main train "
+          f"(first few: {empty_main[:10].tolist()}) -- dropped/missing views?")
+n_tail = n_total_acq - main_start - n_trs
+print(f"readouts: {n_total_acq} raw = {n_extra} empty + {pislquant} pislquant + "
+      f"{n_trs} main" + (f" + {n_tail} trailing (ignored)" if n_tail else ""))
+
+# GE gives no per-readout timestamps; build them from TR so the gating code is vendor-agnostic
+if timestamps is None:
+    timestamps = np.arange(n_total_acq) * tr
+    print("no scanner timestamps (GE): using synthetic timestamps = readout index x TR")
+timestamps = np.asarray(timestamps, dtype=float)[main_start:main_start + n_trs]
 
 # Get nominal matrix size and FOV
 nx = int(defs['Nx'])
@@ -95,7 +136,8 @@ if meas is not None: # Siemens
         puls_trig_ts = None
         print(f"no PULS/PMU trace available ({e}); proceeding fully self-gated")
 
-# else: # GE
+else: # GE
+    HAVE_PULS = False
 
 #%% Step 3: Coil-covariance navigator, golden-angle-lock removal, PCA
 from scipy.signal import detrend
@@ -111,7 +153,8 @@ if n_burnin is None:
     print(f"using fallback n_burnin={n_burnin}")
     
 golden_angle = np.pi * (3 - np.sqrt(5))
-theta = np.mod(np.arange(nav_detrend.shape[0]) * golden_angle, 2 * np.pi)
+# Index 0 is now main-train TR 0, so theta lines up with the rotation used in get_rotated_trajectory
+theta =np.mod(np.arange(nav_detrend.shape[0]) * golden_angle, 2 * np.pi)
 design = np.column_stack(
     [np.ones_like(theta)] +
     [f(k * theta) for k in range(1, N_HARM + 1) for f in (np.cos, np.sin)]
@@ -252,19 +295,9 @@ valid_phase = best_phase[n_burnin:]
 valid_data = ksp[n_burnin:]
 
 #%% Step 6: Gradient delay correction and steady-state cutoff
-n_trs = int(defs['N_TRs'])
+# ksp is already the main train (sliced in Step 1); the .seq trajectory still contains
+# the pislquant blocks (but not the empty GE view), so skip pislquant * n_adc samples.
 n_adc = n_samples
-n_extra = 1 if vendor == 'ge' else 0  # Raw ksp is one TR longer than the .seq file on GE only
-pislquant = int(defs.get('pislquant', 0))  # 0 for Siemens, set explicitly for GE
-
-main_start = n_extra + pislquant
-assert n_total_acq >= main_start + n_trs, (
-    f"ksp has {n_total_acq} TRs, but main_start ({main_start}) + N_TRs ({n_trs}) "
-    f"= {main_start + n_trs} exceeds that -- check n_extra/pislquant against "
-    f"this file's actual layout before trusting the slicing below."
-)
-
-ksp_main = ksp[main_start:main_start + n_trs]
 
 kx_full_raw, ky_full_raw = recon.get_rotated_trajectory(seq, k_traj_adc, n_adc, n_trs, pislquant)
 
@@ -342,3 +375,21 @@ if SAVE_GIF:
     output_path = f"gifs/{gif_filename}"
     frames[0].save(output_path, save_all=True, append_images=frames[1:], duration=150, loop=0)
     print(f"GIF saved successfully to: {output_path}")
+    
+#%%
+n_chk = 40
+th = np.mod(np.arange(ksp.shape[0]) * golden_angle, 2 * np.pi)
+D = np.column_stack([np.ones_like(th), np.cos(th), np.sin(th)])[n_burnin:]
+depth, phase = [], []
+for n in range(n_chk):
+    s = np.sqrt((np.abs(ksp[n_burnin:, :, n]) ** 2).sum(axis=1))   # RSS over coils
+    a, b, c = np.linalg.lstsq(D, s, rcond=None)[0]
+    depth.append(np.hypot(b, c) / a)
+    phase.append(np.degrees(np.arctan2(c, b)))
+dwell = np.diff(t_adc[:2])[0]
+t_us = np.arange(n_chk) * dwell * 1e6
+
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.2))
+ax[0].plot(t_us, depth, 'o-'); ax[0].set_xlabel('time into ADC [µs]'); ax[0].set_ylabel('modulation depth')
+ax[1].plot(t_us, np.unwrap(np.radians(phase)), 'o-'); ax[1].set_xlabel('time into ADC [µs]'); ax[1].set_ylabel('modulation phase [rad]')
+plt.tight_layout()

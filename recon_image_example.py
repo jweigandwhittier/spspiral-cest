@@ -10,8 +10,8 @@ from utils import extract_raw
 #%% Step 1: Reconstruct image
 from utils import recon
 
-data_fn = '/Volumes/JWW-BIC/lipids/test_te/meas_MID00068_FID54555_pulseq_v1p5.dat'
-seq_fn = '/Volumes/JWW-BIC/lipids/test_te/continuous_spiral_gauss_75p0_ppm.seq'
+data_fn = '/Users/jonah/Documents/Vandsburger_Lab/spspiral-cest/data/raw/ge/Exam13706/Series14/ScanArchive_415CBPR2_20261209_182445088_Mute.h5'
+seq_fn = '/Users/jonah/Documents/Vandsburger_Lab/spspiral-cest/sequences/ge/continuous_spiral_spsp_75p0_ppm_spspexc_ge.seq'
 
 _, ksp, _, vendor = extract_raw.extract_kspace(data_fn)
 
@@ -25,7 +25,7 @@ fov = seq.definitions['FOV'][0]
 # TR bookkeeping
 n_trs = int(seq.definitions['N_TRs'])
 n_adc = int(seq.definitions['MaxAdcSegmentLength'])
-n_extra = 1 if vendor == 'ge' else 0  
+n_extra = 0 if vendor == 'ge' else 0  
 pislquant = int(seq.definitions.get('pislquant', 0))
 n_burnin = 0
 
