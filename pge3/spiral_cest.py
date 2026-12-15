@@ -39,14 +39,18 @@ DIFFERENCES from continuous_spiral.py (GE, defaults) + make_pge3_protocol.py, an
   D6  TRID labels are kept as written (CALIB 1, PREP 2, EXC 3, RO 4); SET/LIN/DUMMYSCAN are
       added on each ADC block exactly as make_pge3_protocol.py adds them.
   D7  Excitation 3 (pypulseqpp make_spsp_pulse) has no counterpart in continuous_spiral.py.
-  D8  pulserver's receive-gain prescan replaces pge2's pislquant use. It plays whole
-      repetitions (here the first offset's whole train, 4 + N_TRs readouts), not the 4
-      pislquant TRs: pulserver refuses a gain calibration that ends inside a repetition. The
-      pislquant TRs are kept for identical magnetization history and are DUMMYSCAN.
+  D8  pulserver's receive-gain prescan replaces pge2's pislquant use. Every readout but the
+      first offset's pislquant TRs carries NOPRESCAN = 1, so the prescan acquires those 4
+      (unsaturated, unrotated: the strongest signal of the scan) and stops after them,
+      instead of playing the first offset's whole train. The pislquant TRs of every offset
+      are kept for identical magnetization history and are DUMMYSCAN.
   D9  The console sets what continuous_spiral.py hard-codes: fov, nx, slice thickness, flip,
       interleaves, b1p, tp, seq_dur (time per offset), the offset table, the recovery and
       the excitation. Defaults are its values. ADC dwell (10 us) is fixed, so the console
       bandwidth field is not offered. One sat pulse per TR, as there.
+  D10 Offset table 4 (single offset) has no counterpart in continuous_spiral.py: one train at
+      the offset in user22 (ppm), no 75 ppm reference and no recovery delay. Set user22 to
+      75 for an M0 series. The recon makes the offset image only (no Z/MTRasym/B0 maps).
   Verified (compare_ref.py): for excitations 0, 1, 2 and 4 every block of the design (4188
   blocks for the sinc, 3 offsets) equals continuous_spiral.py's GE .seq files, run with
   the D3 settings, to the .seq file's precision: durations exact, gradients within 3e-6
@@ -101,7 +105,9 @@ OFFSET_TABLES = {               # acquisition order
     1: [75.0, 3.5, -3.5],
     2: [75.0, 2.0, -2.0, 3.5, -3.5],
     3: [float(o) for o in _ZSPEC],              # continuous_spiral.py zspec_offsets_ppm
+    4: None,                                    # single offset: [single_offset_ppm] (D10)
 }
+SINGLE_OFFSET_TABLE = 4
 
 # ---- excitations (console user27) -----------------------------------------------------------
 # SPSP pulses play on logical z only: a single-axis waveform rotated into any plane puts at most
@@ -229,26 +235,34 @@ def spiral_cest(system: pp.Opts | None = None, *,
                 b1_uT: float = 1.20,
                 tp: float = 36e-3,
                 offset_table: int = 0,
+                single_offset_ppm: float = 3.5,
                 seconds_per_offset: float = 12.0,
                 recovery: float = 12.0,
                 excitation: int = 0,
                 self_gating: int = 0,
-                heart_rate_bpm: float = 70.0) -> pp.Sequence:
+                heart_rate_bpm: float = 70.0,
+                display_peak: float = 1000.0) -> pp.Sequence:
     """continuous_spiral.py (GE) merged as make_pge3_protocol.py does; see the module docstring.
 
     Parameters (continuous_spiral.py names in brackets)
     ----------
     fov [fov], n [nx], slice_thickness [slice_thickness], flip_angle_deg [flip_angle],
     n_shots [n_interleaves], b1_uT [b1p], tp [tp], seconds_per_offset [seq_dur],
-    offset_table : index into OFFSET_TABLES [offsets_ppm / zspec_offsets_ppm]
+    offset_table : index into OFFSET_TABLES [offsets_ppm / zspec_offsets_ppm]; 4 = single offset
+    single_offset_ppm : the offset of table 4 (D10); ignored by the other tables
     recovery : pure delay before every offset but the first [make_pge3_protocol --recovery]
     excitation : index into EXCITATIONS [FLAG_SPSP_EXC / FLAG_ADJUST_TE / spsp_exc_mode]
     self_gating, heart_rate_bpm : recon_spspiral_cest.py's CestSelfGating / CestHeartRateBpm
+    display_peak : recon_spspiral_cest.py's CestDisplayPeak (stored value of the first offset
+        image's 99th percentile); recon only, the sequence does not change with it
     """
     system = pp.Opts() if system is None else system
     if int(offset_table) not in OFFSET_TABLES:
         raise ValueError(f"offset table {offset_table} does not exist (0..{max(OFFSET_TABLES)})")
-    offsets = OFFSET_TABLES[int(offset_table)]
+    if int(offset_table) == SINGLE_OFFSET_TABLE:
+        offsets = [float(single_offset_ppm)]
+    else:
+        offsets = OFFSET_TABLES[int(offset_table)]
 
     # D2: continuous_spiral.py's design limits as they are. The limits the scanner hands are
     # what a design aims for, not what it is held to (that is the physical-frame check), and
@@ -281,7 +295,9 @@ def spiral_cest(system: pp.Opts | None = None, *,
     max_samples = int(np.floor(sampling_time / ADC_DWELL))
     adc_total_samples = max_samples - (max_samples % 4)
     if adc_total_samples > MAX_ADC_SAMPLES:
-        raise ValueError(f"{adc_total_samples} ADC samples exceed {MAX_ADC_SAMPLES}")
+        raise ValueError(f"{adc_total_samples} ADC samples per spiral arm ({sampling_time * 1e3:.1f} ms) "
+                         f"exceed {MAX_ADC_SAMPLES}: {int(n_shots)} shots at matrix {int(n)}, "
+                         f"FOV {fov * 1e3:.0f} mm; use more shots or a smaller matrix")
     adc = pps.make_adc(num_samples=adc_total_samples, dwell=ADC_DWELL, delay=dsys.adc_dead_time, system=dsys)
     gx_ro_ref = pps.make_arbitrary_grad(channel="x", waveform=np.real(g), first=0, delay=adc.delay, system=dsys)
     gy_ro_ref = pps.make_arbitrary_grad(channel="y", waveform=np.imag(g), first=0, delay=adc.delay, system=dsys)
@@ -334,8 +350,10 @@ def spiral_cest(system: pp.Opts | None = None, *,
     ro_label = pp.make_label("TRID", "SET", 4)
 
     def set_labels(s, line, dummy):                 # make_pge3_protocol.py, on every ADC block
+        # NOPRESCAN (D8): only the first offset's pislquant readouts set the receive gain
         return [pp.make_label("SET", "SET", s), pp.make_label("LIN", "SET", line),
-                pp.make_label("DUMMYSCAN", "SET", int(dummy))]
+                pp.make_label("DUMMYSCAN", "SET", int(dummy)),
+                pp.make_label("NOPRESCAN", "SET", int(not (dummy and s == 0)))]
 
     seq = pp.Sequence(system)
     for s, offset_ppm in enumerate(offsets):
@@ -388,7 +406,9 @@ def spiral_cest(system: pp.Opts | None = None, *,
                              dsys.adc_raster_time * 1e6, dsys.block_duration_raster * 1e6],
         "DesignDeadTimes_us": [dsys.rf_dead_time * 1e6, dsys.rf_ringdown_time * 1e6, dsys.adc_dead_time * 1e6],
         "CestSelfGating": int(self_gating), "CestHeartRateBpm": float(heart_rate_bpm),
-        "ReconParameters": "Offsets_ppm N_TRs_per_offset TR CestSelfGating CestHeartRateBpm",
+        "CestDisplayPeak": float(display_peak),
+        "ReconParameters": "Offsets_ppm N_TRs_per_offset TR CestSelfGating CestHeartRateBpm "
+                           "CestDisplayPeak",
     }
     for key, value in definitions.items():
         seq.set_definition(key=key, value=value)
@@ -409,7 +429,13 @@ class SpiralCest(SequencePlugin):
         UIParam.user_value(20): FloatParam("b1_uT", unit="uT", range_min=0.1, range_max=6.0, range_incr=0.05),
         UIParam.user_name(21): Description("Sat pulse duration"),
         UIParam.user_value(21): TimeParam("tp", range_min=2000, range_max=200_000),
-        UIParam.user_name(24): Description("Offsets: 0 2ppm 1 3.5ppm 2 both 3 Zspec"),
+        UIParam.user_name(22): Description("Single offset (ppm), offset table 4"),
+        UIParam.user_value(22): FloatParam("single_offset_ppm", unit="ppm", range_min=-100.0,
+                                           range_max=100.0, range_incr=0.05),
+        UIParam.user_name(23): Description("Recon display peak (image brightness)"),
+        UIParam.user_value(23): FloatParam("display_peak", range_min=100.0, range_max=30000.0,
+                                           range_incr=100.0),
+        UIParam.user_name(24): Description("Offsets: 0 2 1 3.5 2 both 3 Z 4 single"),
         UIParam.user_value(24): IntParam("offset_table", range_min=0, range_max=max(OFFSET_TABLES)),
         UIParam.user_name(25): Description("Time per offset"),
         UIParam.user_value(25): TimeParam("seconds_per_offset", range_min=1_000_000, range_max=60_000_000),

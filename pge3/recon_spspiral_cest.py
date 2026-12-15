@@ -33,6 +33,10 @@ Tunable from the protocol, as ReconParameters definitions (make_pge3_protocol.py
   Retrospective cardiac self-gating (off by default), as recon_core.py steps 3-5 do it:
   CestSelfGating (0 | 1)  CestHeartRateBpm (70, the approximate HR prior)  CestHRTolBpm (10)
   CestCardiacBins (8)  CestNavSamples (8)  CestGatedMapsBin (-1: maps from all TRs; else that bin)
+  Display scaling of the magnitude images (series 0 and the cine), like Siemens' image scale
+  factor: CestImageScale (0: automatic, the first offset image's 99th percentile is stored at
+  CestDisplayPeak; > 0: that multiplier) and CestDisplayPeak (1000; console user23). One factor for the whole
+  series, so offsets keep their ratios; the maps are computed from the unscaled images.
 
 With CestSelfGating = 1, each offset's train is gated on its own: the coil-wise navigator (the
 first CestNavSamples samples from the spiral centre), golden-angle-locked harmonics removed,
@@ -46,6 +50,8 @@ diastole has to be read off the cine. When gating fails on an offset (too few TR
 the HR window), that offset falls back to the ungated image and the log says so.
 The gating needs scipy (signal, optimize, stats) in EnvPulserver on the VRE.
 
+NUFFTs, density and coil maps run on the GPU the proxy gives the series (context.device) and
+fall back to the CPU, for the rest of the series, the first time the GPU fails.
 Dependencies: numpy, torch, bartorch and pulserver (all in EnvPulserver); matplotlib only for
 series 5, which is skipped without it.
 
@@ -78,6 +84,8 @@ DEFAULTS = {
     "CestCardiacBins": 8,
     "CestNavSamples": 8,
     "CestGatedMapsBin": -1,
+    "CestImageScale": 0.0,
+    "CestDisplayPeak": 1000.0,
 }
 MIN_ZSPEC_OFFSETS = 5          # saturated offsets inside +/- B0 search needed to fit B0
 MAX_VIRTUAL_COILS = 12         # SVD coil compression above this many receive channels
@@ -162,29 +170,35 @@ def compress(ksp, basis):
     return np.einsum("cv,scn->svn", basis.conj(), ksp).astype(np.complex64)
 
 
-def density(points, shape):
-    import bartorch
+def _tensor(array, device):
+    """NumPy array as a torch tensor on `device` (None: the host)."""
     import torch
-    p = torch.from_numpy(np.ascontiguousarray(points[..., :2].reshape(-1, 2)))
-    return bartorch.estimate_density(p, shape).reshape(points.shape[:2]).numpy()
+    t = torch.from_numpy(np.ascontiguousarray(array))
+    return t if device is None else t.to(device)
 
 
-def coil_maps(ksp, points, shape):
+def density(points, shape, device=None):
+    import bartorch
+    p = _tensor(points[..., :2].reshape(-1, 2), device)
+    return bartorch.estimate_density(p, shape).reshape(points.shape[:2]).cpu().numpy()
+
+
+def coil_maps(ksp, points, shape, device=None):
     """(coils, ny, nx) sensitivities by bart nlinv, as pulserver's own NUFFT recon fits them."""
     import torch
     from pulserver.recon.handlers.pics import nlinv_estimate
-    samples = torch.from_numpy(np.ascontiguousarray(ksp.transpose(1, 0, 2)))       # (coils, shots, n)
-    maps = nlinv_estimate(samples, torch.from_numpy(points), (1, *shape))
+    samples = _tensor(ksp.transpose(1, 0, 2), device)                              # (coils, shots, n)
+    maps = nlinv_estimate(samples, _tensor(points, device), (1, *shape))
     maps = maps.cpu().numpy().reshape(ksp.shape[1], *shape)
     return maps
 
 
-def combined_image(ksp, points, dcf, maps, shape):
+def combined_image(ksp, points, dcf, maps, shape, device=None):
     """Density-compensated adjoint NUFFT, coils combined with the sensitivities: (ny, nx) complex."""
     import bartorch
     import torch
-    y = torch.from_numpy(np.ascontiguousarray((ksp * dcf[:, None, :]).transpose(1, 0, 2)))[..., None]
-    coil_images = bartorch.nufft_adjoint(y, torch.from_numpy(points), (1, *shape)).cpu().numpy()
+    y = _tensor((ksp * dcf[:, None, :]).transpose(1, 0, 2), device)[..., None]
+    coil_images = bartorch.nufft_adjoint(y, _tensor(points, device), (1, *shape)).cpu().numpy()
     coil_images = coil_images.reshape(ksp.shape[1], *shape)
     if maps is None:
         return np.sqrt(np.sum(np.abs(coil_images) ** 2, axis=0)).astype(np.complex64)
@@ -523,6 +537,8 @@ class SpiralCestRecon(ReconPlugin):
     def startup(self, context):
         super().startup(context)
         self._memos = {}
+        self.device = getattr(context, "device", None)      # the GPU the proxy gave, or None
+        log.info("NUFFTs on %s", self.device or "the CPU")
         header = context.header
         self.params = _parameters(header)
         text = user_parameter(header, "Offsets_ppm")
@@ -535,6 +551,7 @@ class SpiralCestRecon(ReconPlugin):
         self.f0_hz = GAMMA_HZ_PER_T * float(field or 3.0)
         self.images = {}
         self.cines = {}
+        self.display_scale = None
         self.reference = None
         self.offsets_description = describe("CEST", self.offsets, "ppm acq order")
         self.done = False
@@ -574,17 +591,18 @@ class SpiralCestRecon(ReconPlugin):
                                      what="coil compression")
             ksp = compress(ksp, basis)
         dcf = self.memo(context, ("spspiral-cest", "density", digest(points)),
-                               lambda: density(points, self.shape), what="density compensation")
+                               lambda: self.on_device(density, points, self.shape),
+                               what="density compensation")
 
         def fit_maps():
             try:
-                return coil_maps(ksp, points, self.shape)
+                return self.on_device(coil_maps, ksp, points, self.shape)
             except Exception as error:                                   # noqa: BLE001
                 log.warning("coil maps failed (%s): combining by root sum of squares", error)
                 return None
 
         maps = self.memo(context, ("spspiral-cest", "coil maps"), fit_maps, what="coil sensitivities")
-        image = np.abs(combined_image(ksp, points, dcf, maps, self.shape))
+        image = np.abs(self.on_device(combined_image, ksp, points, dcf, maps, self.shape))
         self.reference = acqs[len(acqs) // 2]
         offset = self.offsets[s] if s < len(self.offsets) else float("nan")
 
@@ -598,13 +616,44 @@ class SpiralCestRecon(ReconPlugin):
         self.images[s] = image
         log.info("offset %d/%d (%+.2f ppm) reconstructed", s + 1, len(self.offsets), offset)
 
-        results.insert(0, ReconResult(image.astype(np.float32), reference=self.reference,
+        results.insert(0, ReconResult(self.displayed(image), reference=self.reference,
                                       series_index=SERIES_OFFSETS, image_index=s,
-                                      attributes={"SeriesDescription": self.offsets_description}))
+                                      attributes={"SeriesDescription": self.offsets_description,
+                                                  **self.display_attributes()}))
         if len(self.images) == len(self.offsets) and not self.done:
             self.done = True
             results += self.cest_results(context, data)
         return results
+
+    def on_device(self, fn, *args):
+        """fn(*args, device=...) on the series' GPU; on the CPU for the rest of the series if it fails."""
+        if self.device is not None:
+            try:
+                return fn(*args, device=self.device)
+            except Exception as error:                                   # noqa: BLE001
+                log.warning("GPU %s failed (%s): CPU for the rest of the series", self.device, error)
+                self.device = None
+        return fn(*args, device=None)
+
+    def displayed(self, image):
+        """Magnitude image in display units: one factor for the series, fixed by its first image."""
+        image = np.nan_to_num(np.abs(np.asarray(image, dtype=np.float64)))
+        if self.display_scale is None:
+            fixed = float(self.params["CestImageScale"])
+            if fixed > 0:
+                self.display_scale = fixed
+            else:
+                p99 = float(np.percentile(image, 99))
+                self.display_scale = float(self.params["CestDisplayPeak"]) / p99 if p99 > 0 else 1.0
+            log.info("display scale %.4g (CestImageScale %g)", self.display_scale,
+                     float(self.params["CestImageScale"]))
+        return np.clip(image * self.display_scale, 0, 65535).astype(np.float32)
+
+    def display_attributes(self):
+        """Stored values are display units (slope 1), windowed 0 .. CestDisplayPeak."""
+        peak = float(self.params["CestDisplayPeak"])
+        return {"RescaleSlope": 1.0, "RescaleIntercept": 0.0,
+                "WindowCenter": f"{peak / 2:g}", "WindowWidth": f"{peak:g}"}
 
     def gated(self, context, s, offset, acqs, ksp, traj, points, maps):
         """Cine of offset `s` from its own train; [] (and the ungated image) when it fails."""
@@ -643,15 +692,17 @@ class SpiralCestRecon(ReconPlugin):
                 continue
             pts_b = pts_s[sel]
             dcf_b = self.memo(context, ("spspiral-cest", "density", digest(pts_b)),
-                                     lambda pts_b=pts_b: density(pts_b, self.shape),
+                                     lambda pts_b=pts_b: self.on_device(density, pts_b, self.shape),
                                      what="bin density compensation")
-            cine.append(np.abs(combined_image(ksp_s[sel], pts_b, dcf_b, maps, self.shape)))
+            cine.append(np.abs(self.on_device(combined_image, ksp_s[sel], pts_b, dcf_b, maps,
+                                              self.shape)))
         self.cines[s] = cine
 
         desc = (f"CEST cine {n_bins} bins self-gated "
                 f"{int(round(p['CestHeartRateBpm']))}+-{int(round(p['CestHRTolBpm']))} bpm")[:64]
-        out = [ReconResult(img.astype(np.float32), reference=self.reference, series_index=SERIES_CINE,
-                           image_index=s * n_bins + b, attributes={"SeriesDescription": desc})
+        out = [ReconResult(self.displayed(img), reference=self.reference, series_index=SERIES_CINE,
+                           image_index=s * n_bins + b,
+                           attributes={"SeriesDescription": desc, **self.display_attributes()})
                for b, img in enumerate(cine)]
         rgb = gating_plot(info, fs, f"offset {offset:+g} ppm")
         if rgb is not None:
@@ -668,6 +719,9 @@ class SpiralCestRecon(ReconPlugin):
 
     def cest_results(self, context, data):
         sets = sorted(self.images)
+        if len(sets) < 2:                 # single-offset protocol: nothing to normalise or pair
+            log.info("single offset: offset image only, no CEST maps")
+            return []
         stack = np.stack([self.images[i] for i in sets])
         res = analyse(self.offsets[sets], stack, self.params, self.f0_hz)
         ref = self.reference

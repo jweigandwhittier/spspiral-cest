@@ -58,7 +58,9 @@ difference (D1-D9); the main ones:
 | User CV | Entry |
 |---|---|
 | user20-21 | sat peak B1 [uT] (`b1p`), pulse duration (`tp`) |
-| user24 | offset table: 0 = `offsets_ppm`, 1 = +/-3.5 ppm, 2 = both, 3 = `zspec_offsets_ppm` |
+| user22 | single offset [ppm], used by offset table 4 |
+| user23 | recon display peak: the stored value of the first offset image's 99th percentile (series 0 and cine; maps unaffected) |
+| user24 | offset table: 0 = `offsets_ppm`, 1 = +/-3.5 ppm, 2 = both, 3 = `zspec_offsets_ppm`, 4 = single offset (user22; no 75 ppm reference, offset image only) |
 | user25-26 | time per offset (`seq_dur`), recovery between offsets |
 | user27 | excitation: 0 sinc, 1 binomial SPSP, 2 SLR SPSP, 3 pypulseqpp SPSP, 4 TE-matched sub-pulse |
 | user28-29 | recon self-gating on/off, approximate heart rate [bpm] |

@@ -132,6 +132,7 @@ def debug_app(plugins, a):
     kwargs = {}
     if a.exc is not None: kwargs["excitation"] = a.exc
     if a.offset_table is not None: kwargs["offset_table"] = a.offset_table
+    if a.single_offset is not None: kwargs["single_offset_ppm"] = a.single_offset
     if a.time_per_offset is not None: kwargs["seconds_per_offset"] = a.time_per_offset
     if a.recovery is not None: kwargs["recovery"] = a.recovery
     print(f"   spiral_cest(system, **{kwargs})   (--set entries are not passed here)")
@@ -167,7 +168,8 @@ def debug_app(plugins, a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exc", type=int, help="user27: 0 sinc 1 binomial 2 SLR 3 pypulseqpp 4 TE-matched")
-    ap.add_argument("--offset-table", type=int, help="user24: 0 +/-2 ppm, 1 +/-3.5, 2 both, 3 Z-spectrum")
+    ap.add_argument("--offset-table", type=int, help="user24: 0 +/-2 ppm, 1 +/-3.5, 2 both, 3 Z-spectrum, 4 single (--single-offset)")
+    ap.add_argument("--single-offset", type=float, help="user22: the offset [ppm] of offset table 4")
     ap.add_argument("--time-per-offset", type=float, help="user25 [s]")
     ap.add_argument("--recovery", type=float, help="user26 [s]")
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="any console entry, e.g. nx=96")
@@ -184,6 +186,7 @@ def main():
     values = {}
     if a.exc is not None: values["user27_value"] = a.exc
     if a.offset_table is not None: values["user24_value"] = a.offset_table
+    if a.single_offset is not None: values["user22_value"] = a.single_offset
     if a.time_per_offset is not None: values["user25_value"] = int(round(a.time_per_offset * 1e6))
     if a.recovery is not None: values["user26_value"] = int(round(a.recovery * 1e6))
     for kv in a.set:
