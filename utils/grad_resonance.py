@@ -1,9 +1,14 @@
 """
 Gradient mechanical / acoustic resonance check for Pulseq sequences.
 
-Reads GE's lock-out tables (copied from /srv/nfs/psd/etc on the scanner into
-coil_data/ge/<coil>/) and checks the PyPulseq gradient spectrum
-(Sequence.calc_grad_spectrum) against them.
+Reads the scanner's forbidden gradient frequencies and checks the PyPulseq
+gradient spectrum (calculate_gradient_spectrum) against them:
+  GE:      lock-out tables from /srv/nfs/psd/etc, in coil_data/ge/<coil>/
+  Siemens: gradient-system .asc files, in coil_data/siemens/
+           (asGPAParameters[i].sGCParameters.aflAcousticResonanceFrequency /
+           ...Bandwidth: centre and full width in Hz, all axes, no amplitude
+           gate; the same keys PyPulseq's asc_to_acoustic_resonances and
+           seqeyes read)
 
 GE file formats (comments start with '#', last token is a checksum):
 
@@ -75,6 +80,7 @@ class ResonanceBand:
 @dataclass
 class CoilLimits:
     coil: str
+    vendor: str = "GE"
     bands: List[ResonanceBand] = field(default_factory=list)
     provisional: bool = False
     notes: List[str] = field(default_factory=list)
@@ -232,6 +238,46 @@ def load_ge_coil_limits(coil: str, coil_data_dir="coil_data/ge",
     return lim
 
 
+def load_siemens_asc_limits(asc_file) -> CoilLimits:
+    """
+    Forbidden frequencies from a Siemens gradient-system .asc file.
+
+    Reads every asGPAParameters[i].sGCParameters entry (several gradient modes
+    can be listed), skips zero entries and takes the union. Siemens enforces
+    these for EPI gradient trains ('EGT'), so they are treated like GE's
+    always-locked mechanical bands (any axis, no amplitude gate).
+    """
+    from pypulseq.utils.siemens.readasc import readasc
+    asc_file = Path(asc_file)
+    asc, _ = readasc(str(asc_file))
+    gpa = asc.get("asGPAParameters")
+    if not gpa:
+        raise ValueError(f"{asc_file.name}: no asGPAParameters (not a gradient-system .asc?)")
+
+    coil_type, bands, seen = None, [], set()
+    for p in (gpa.values() if isinstance(gpa, dict) else gpa):
+        gc = p.get("sGCParameters") if isinstance(p, dict) else None
+        if not gc:
+            continue
+        coil_type = coil_type or gc.get("tType")
+        freqs = gc.get("aflAcousticResonanceFrequency", {}) or {}
+        bws = gc.get("aflAcousticResonanceBandwidth", {}) or {}
+        seqs = gc.get("atAcousticResonanceConcernedSeq", {}) or {}
+        items = freqs.items() if isinstance(freqs, dict) else enumerate(freqs)
+        for k, f in items:
+            bw = bws.get(k, 0) if isinstance(bws, dict) else bws[k]
+            if not f or not bw or (f, bw) in seen:
+                continue
+            seen.add((f, bw))
+            tag = seqs.get(k, "") if isinstance(seqs, dict) else ""
+            bands.append(ResonanceBand(
+                f - bw / 2, f + bw / 2, None, "mechanical", 0.0, asc_file.name,
+                f"{f:g} +/- {bw / 2:g} Hz" + (f" ({tag})" if tag else "")))
+    if not bands:
+        raise ValueError(f"{asc_file.name}: no acoustic resonances found")
+    return CoilLimits(coil=coil_type or asc_file.stem, vendor="Siemens", bands=bands)
+
+
 # ------------------------------------------------------------------ #
 # Spectrum + check
 # ------------------------------------------------------------------ #
@@ -249,6 +295,7 @@ class BandResult:
 @dataclass
 class ResonanceReport:
     coil: str
+    vendor: str
     results: List[BandResult]
     frequencies: np.ndarray
     spectra_mTm: Dict[str, np.ndarray]     # 'x','y','z','rss'
@@ -265,7 +312,7 @@ class ResonanceReport:
         return self.worst != "FAIL"
 
     def summary(self) -> str:
-        lines = [f"[resonance] GE coil {self.coil.upper()}  |  orientation check: {self.orientation}  "
+        lines = [f"[resonance] {self.vendor} coil {self.coil.upper()}  |  orientation check: {self.orientation}  "
                  f"|  overall: {self.worst}"]
         for n in self.notes:
             lines.append(f"[resonance]   NOTE: {n}")
@@ -298,7 +345,8 @@ class ResonanceReport:
                        hatch=None if r.band.kind == "mechanical" else "//")
         ax.set_xlabel("Frequency [Hz]")
         ax.set_ylabel("Equivalent sinusoid amplitude [mT/m]")
-        ax.set_title(title or f"Gradient spectrum vs {self.coil.upper()} lock-outs ({self.worst})")
+        ax.set_title(title or f"Gradient spectrum vs {self.vendor} {self.coil.upper()} "
+                              f"forbidden bands ({self.worst})")
         ax.legend(loc="upper right")
         ax.set_xlim(0, f[-1])
         return ax
@@ -414,13 +462,22 @@ def check_gradient_resonances(
     if narrow:
         notes.append(f"{len(narrow)} band(s) narrower than the ~{res_hz:.0f} Hz spectral resolution "
                      f"(window {window_width*1e3:.0f} ms, grid {df:.1f} Hz); leakage from nearby lines counts.")
-    return ResonanceReport(limits.coil, results, freqs, spectra, orientation, notes)
+    return ResonanceReport(limits.coil, limits.vendor, results, freqs, spectra, orientation, notes)
 
 
-def check_and_report(seq, coil: str, coil_data_dir="coil_data/ge", plot: bool = False,
-                     save_plot: Optional[str] = None, **kwargs) -> ResonanceReport:
-    """Load limits for `coil`, run the check, print the summary, optionally plot/save."""
-    limits = load_ge_coil_limits(coil, coil_data_dir)
+def check_and_report(seq, coil: Optional[str] = None, coil_data_dir="coil_data/ge",
+                     asc_file=None, plot: bool = False, save_plot: Optional[str] = None,
+                     **kwargs) -> ResonanceReport:
+    """
+    Load limits, run the check, print the summary, optionally plot/save.
+    GE: pass `coil` (e.g. 'hrmw'). Siemens: pass `asc_file` (gradient-system .asc).
+    """
+    if asc_file is not None:
+        limits = load_siemens_asc_limits(asc_file)
+    elif coil is not None:
+        limits = load_ge_coil_limits(coil, coil_data_dir)
+    else:
+        raise ValueError("Pass coil= (GE) or asc_file= (Siemens).")
     rep = check_gradient_resonances(seq, limits, **kwargs)
     print(rep.summary())
     if plot or save_plot:
@@ -433,5 +490,6 @@ def check_and_report(seq, coil: str, coil_data_dir="coil_data/ge", plot: bool = 
         else:
             plt.close(ax.figure)
     if rep.worst == "FAIL":
-        warnings.warn(f"Gradient resonance check FAILED for coil {coil.upper()}", stacklevel=2)
+        warnings.warn(f"Gradient resonance check FAILED for {limits.vendor} coil "
+                      f"{limits.coil.upper()}", stacklevel=2)
     return rep

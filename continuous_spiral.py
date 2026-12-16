@@ -88,9 +88,12 @@ FLAG_SPSP_EXC_VERIFY_PLOT = True # Also show the verification plot (independent 
 FLAG_SEQEYES = True
 FLAG_PLOT = False # Also for plotting with GE
 
-# Gradient resonance check (GE only): gradient spectrum vs GE's mechanical/acoustic
-# lock-out tables in coil_data/ge/<coil>/ (coil from prep_pge2 site config)
+# Gradient resonance check: gradient spectrum vs the scanner's forbidden frequencies
+#   GE:      lock-out tables in coil_data/ge/<coil>/ (coil from prep_pge2 site config)
+#   Siemens: gradient-system .asc in coil_data/siemens/ (SIEMENS_ASC_FILE; None = skip)
+# See coil_data/README.md for which files to get.
 FLAG_RESONANCE_CHECK = True
+SIEMENS_ASC_FILE = None  # e.g. 'MP_GPA_K2309_2250V_951A_AS82.asc' (file name in coil_data/siemens/)
 FLAG_RESONANCE_PLOT = False    # Show the spectrum plot (a PNG is always saved next to the .seq)
 FLAG_RESONANCE_STRICT = False  # Raise (no conversion/deploy) if the check FAILs
 
@@ -705,28 +708,37 @@ def set_exc_definitions(seq_scan):
         seq_scan.set_definition('ExcTEPostDelay', float(te_post_delay))
 
 
-def run_resonance_check(seq_scan, seq_name):
+def run_resonance_check(seq_scan, seq_name, time_range=None):
     """
-    GE only: check seq_scan's gradient spectrum against the site's coil
-    lock-out tables (utils/grad_resonance.py). Prints a per-band report,
-    saves <seq_name>_resonance.png next to the .seq, and records the result
-    in the .seq definitions. Raises if FLAG_RESONANCE_STRICT and it FAILs.
+    Check seq_scan's gradient spectrum against the scanner's forbidden
+    frequencies (utils/grad_resonance.py). GE: coil from the prep_pge2 site
+    config; Siemens: SIEMENS_ASC_FILE. Prints a per-band report, saves
+    <seq_name>_resonance.png next to the .seq and records the result in the
+    .seq definitions. Raises if FLAG_RESONANCE_STRICT and it FAILs.
     """
-    coil = prep_pge2.get_conversion_wait_params(SITE)['coil']
-    if coil is None:
-        print(f'[{seq_name}] Resonance check skipped: no coil set for site {SITE} in prep_pge2.')
-        return None
-    coil_data_dir = Path(__file__).resolve().parent / 'coil_data' / 'ge'
+    coil_root = Path(__file__).resolve().parent / 'coil_data'
+    if FLAG_GE:
+        coil = prep_pge2.get_conversion_wait_params(SITE)['coil']
+        if coil is None:
+            print(f'[{seq_name}] Resonance check skipped: no coil set for site {SITE} in prep_pge2.')
+            return None
+        kwargs = dict(coil=coil, coil_data_dir=coil_root / 'ge')
+    else:
+        if SIEMENS_ASC_FILE is None:
+            print(f'[{seq_name}] Resonance check skipped: SIEMENS_ASC_FILE not set.')
+            return None
+        kwargs = dict(asc_file=coil_root / 'siemens' / SIEMENS_ASC_FILE)
+
     rep = grad_resonance.check_and_report(
-        seq_scan, coil,
-        coil_data_dir=coil_data_dir,
+        seq_scan, **kwargs,
+        time_range=time_range,
         plot=FLAG_RESONANCE_PLOT,
         save_plot=f'{output_dir}/{seq_name}_resonance.png',
     )
-    seq_scan.set_definition('ResonanceCheck', f'{coil}:{rep.worst}')
+    seq_scan.set_definition('ResonanceCheck', f'{rep.coil}:{rep.worst}')
     if FLAG_RESONANCE_STRICT and not rep.passed:
-        raise RuntimeError(f'[{seq_name}] Gradient resonance check FAILED for {coil.upper()}; '
-                           f'not converting/deploying (FLAG_RESONANCE_STRICT).')
+        raise RuntimeError(f'[{seq_name}] Gradient resonance check FAILED for {rep.vendor} '
+                           f'{rep.coil.upper()} (FLAG_RESONANCE_STRICT).')
     return rep
 
 
@@ -759,7 +771,7 @@ def build_and_save_single_offset_seq(seq_name, offset_ppm):
             print(f'[{seq_name} / {tag}] Timing check FAILED! Error listing follows:')
             [print(e) for e in error_report]
 
-    if FLAG_GE and FLAG_RESONANCE_CHECK:
+    if FLAG_RESONANCE_CHECK:
         run_resonance_check(seq_scan, seq_name)
 
     seq_scan.set_definition('Name', seq_name)
@@ -867,6 +879,10 @@ else:
         else:
             print(f'[{seq_name} / {tag}] Timing check FAILED! Error listing follows:')
             [print(e) for e in error_report]
+
+    if FLAG_RESONANCE_CHECK:
+        # Every offset plays the same gradients: check the first TR train only
+        run_resonance_check(seq_scan, seq_name, time_range=[0, (pislquant + n_trs) * tr])
 
     seq_scan.set_definition('Name', seq_name)
     seq_scan.set_definition('FOV', [fov, fov, slice_thickness])
