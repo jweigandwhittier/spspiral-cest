@@ -14,7 +14,7 @@ import pypulseq as pp
 from pypulseq.convert import convert
 from seqeyes import seqeyes
 from packaging.version import Version
-from utils import vds, spsp, prep_pge2, spsp_exc
+from utils import vds, spsp, prep_pge2, spsp_exc, grad_resonance
 
 # ========================================== #
 # Hardware limits
@@ -26,8 +26,10 @@ DESIGN_MAX_GRAD = 30   # mT/m
 DESIGN_MAX_SLEW = 78   # mT/m/ms
 
 # Limits used ONLY for the SPSP excitation design (FLAG_SPSP_EXC / FLAG_ADJUST_TE)
+# Slew per spsp_exc_mode, the values pge3/spiral_cest.py plays (its D3): GE axes are 119.6 T/m/s
+# on the MR750w, so 130 is refused there. Siemens uses the same values for cross-vendor parity.
 EXC_MAX_GRAD = 33   # mT/m
-EXC_MAX_SLEW = 130  # mT/m/ms
+EXC_MAX_SLEW_BY_MODE = {'binomial': 110, 'slr': 115}  # mT/m/ms (= T/m/s); was 130 for both
 
 # Siemens 3T
 system = pp.opts.Opts(
@@ -62,7 +64,7 @@ system_ge = pp.opts.Opts(
 # Sequence flags
 # ========================================== #
 # Flags for sequence writing
-FLAG_GE = True # Write sequence for GE?
+FLAG_GE = False # Write sequence for GE?
 FLAG_SIM = False # Also write a sequence for simulation with BMCTool?
 
 # ZSPEC: when True, ONLY the ZSPEC offsets are written (the offsets_ppm
@@ -85,6 +87,12 @@ FLAG_SPSP_EXC_VERIFY_PLOT = True # Also show the verification plot (independent 
 # Plotting and visualization flags 
 FLAG_SEQEYES = True
 FLAG_PLOT = False # Also for plotting with GE
+
+# Gradient resonance check (GE only): gradient spectrum vs GE's mechanical/acoustic
+# lock-out tables in coil_data/ge/<coil>/ (coil from prep_pge2 site config)
+FLAG_RESONANCE_CHECK = True
+FLAG_RESONANCE_PLOT = False    # Show the spectrum plot (a PNG is always saved next to the .seq)
+FLAG_RESONANCE_STRICT = False  # Raise (no conversion/deploy) if the check FAILs
 
 # Other flags
 FLAG_TEST_REPORT = False
@@ -183,7 +191,7 @@ tp = 36e-3 # Saturation pulse duration [s]
 spoil_rise_time = 1e-3 # CEST spoiler gradient rise time [s]
 spoil_dur = 6.5e-3 # CEST spoiler gradient duration [s]
 spoil_amp = 0.8 * system.max_grad # CEST spoiler gradient amplitude
-offsets_ppm = [75.00, 2.00, -2.00]
+offsets_ppm = [75.00]
 tissue_t1 = 2.4 # Assumed tissue/phantom T1 [s]; used for ZSPEC inter-offset recovery delay
 
 # Readout parameters
@@ -197,7 +205,8 @@ rf_spoiling_inc = 117 # [deg]
 # SPSP excitation parameters (used if FLAG_SPSP_EXC, or as TE reference if FLAG_ADJUST_TE)
 spsp_exc_mode = 'binomial' # 'slr' (LS/SLR envelope, plateau-only RF) or 'binomial' (1-2-1, VERSE, ~3.4 ms)
 # None -> mode default (see spsp_exc._MODE_DEFAULTS). Explicit values override the mode.
-spsp_exc_tbw = None # Spatial sub-pulse TBW (slr 2.0, binomial 3.5)
+# Binomial TBW 3.0, as pge3 (BINOMIAL_TBW): TBW 3.5 needs >= 130 T/m/s at 8 mm. SLR keeps its 2.0.
+spsp_exc_tbw = {'binomial': 3.0, 'slr': None}[spsp_exc_mode] # Spatial sub-pulse TBW (mode defaults: slr 2.0, binomial 3.5)
 spsp_exc_n_sub = None # Number of sub-pulses (slr 7, binomial 3)
 spsp_exc_fat_ppm = -3.4 # Lipid resonance to null, relative to water [ppm]
 spsp_exc_pb_hw = None # Water passband half-width [Hz] (slr 100; binomial 50, verify report only)
@@ -260,7 +269,7 @@ te_matched = FLAG_ADJUST_TE and not FLAG_SPSP_EXC
 if FLAG_SPSP_EXC or FLAG_ADJUST_TE:
     system_exc = copy.deepcopy(system)
     system_exc.max_grad = convert(from_value=EXC_MAX_GRAD, from_unit='mT/m', gamma=system.gamma)
-    system_exc.max_slew = convert(from_value=EXC_MAX_SLEW, from_unit='T/m/s', gamma=system.gamma)
+    system_exc.max_slew = convert(from_value=EXC_MAX_SLEW_BY_MODE[spsp_exc_mode], from_unit='T/m/s', gamma=system.gamma)
     rf_spsp, gz_spsp, spsp_exc_info = spsp_exc.design_spsp_exc(
         system_exc,
         flip_angle = np.deg2rad(flip_angle),
@@ -696,6 +705,31 @@ def set_exc_definitions(seq_scan):
         seq_scan.set_definition('ExcTEPostDelay', float(te_post_delay))
 
 
+def run_resonance_check(seq_scan, seq_name):
+    """
+    GE only: check seq_scan's gradient spectrum against the site's coil
+    lock-out tables (utils/grad_resonance.py). Prints a per-band report,
+    saves <seq_name>_resonance.png next to the .seq, and records the result
+    in the .seq definitions. Raises if FLAG_RESONANCE_STRICT and it FAILs.
+    """
+    coil = prep_pge2.get_conversion_wait_params(SITE)['coil']
+    if coil is None:
+        print(f'[{seq_name}] Resonance check skipped: no coil set for site {SITE} in prep_pge2.')
+        return None
+    coil_data_dir = Path(__file__).resolve().parent / 'coil_data' / 'ge'
+    rep = grad_resonance.check_and_report(
+        seq_scan, coil,
+        coil_data_dir=coil_data_dir,
+        plot=FLAG_RESONANCE_PLOT,
+        save_plot=f'{output_dir}/{seq_name}_resonance.png',
+    )
+    seq_scan.set_definition('ResonanceCheck', f'{coil}:{rep.worst}')
+    if FLAG_RESONANCE_STRICT and not rep.passed:
+        raise RuntimeError(f'[{seq_name}] Gradient resonance check FAILED for {coil.upper()}; '
+                           f'not converting/deploying (FLAG_RESONANCE_STRICT).')
+    return rep
+
+
 def build_and_save_single_offset_seq(seq_name, offset_ppm):
     """
     Shared helper: given a seq_name and a single offset_ppm, builds a fresh
@@ -724,6 +758,9 @@ def build_and_save_single_offset_seq(seq_name, offset_ppm):
         else:
             print(f'[{seq_name} / {tag}] Timing check FAILED! Error listing follows:')
             [print(e) for e in error_report]
+
+    if FLAG_GE and FLAG_RESONANCE_CHECK:
+        run_resonance_check(seq_scan, seq_name)
 
     seq_scan.set_definition('Name', seq_name)
     seq_scan.set_definition('FOV', [fov, fov, slice_thickness])

@@ -4,8 +4,7 @@ Deployed as sequences/sequence<N>.py (N >= 50) and selected on the console as th
 pulserver<N>. It builds, for what the operator enters, the sequence continuous_spiral.py writes
 for GE (FLAG_GE, rotext rotation) and make_pge3_protocol.py merges into one protocol:
 
-    per offset:  pislquant receive-gain TRs (exc + unrotated readout, no saturation)
-                 then N_TRs x [Gaussian sat pulse -> 3-axis CEST spoiler -> excitation
+    per offset:  N_TRs x [Gaussian sat pulse -> 3-axis CEST spoiler -> excitation
                  (-> slice refocus) -> golden-angle-rotated VDS spiral -> rewinder + slice spoiler]
     offsets but the first are preceded by `recovery` seconds of pure delay
 
@@ -36,14 +35,19 @@ DIFFERENCES from continuous_spiral.py (GE, defaults) + make_pge3_protocol.py, an
       zspec_offsets_ppm) in one series, as make_pge3_protocol.py --preset zspec merges it.
   D5  No .pge2 conversion, psdRfWait/psdGrdWait/coil site parameters or deploy script:
       pulserver plays this design directly and applies its own GE timing.
-  D6  TRID labels are kept as written (CALIB 1, PREP 2, EXC 3, RO 4); SET/LIN/DUMMYSCAN are
-      added on each ADC block exactly as make_pge3_protocol.py adds them.
+  D6  TRID labels are kept as written (PREP 2, EXC 3, RO 4; CALIB 1 is unused, see D8); SET/LIN
+      are added on each ADC block as make_pge3_protocol.py adds them (no DUMMYSCAN, see D8).
   D7  Excitation 3 (pypulseqpp make_spsp_pulse) has no counterpart in continuous_spiral.py.
-  D8  pulserver's receive-gain prescan replaces pge2's pislquant use. Every readout but the
-      first offset's pislquant TRs carries NOPRESCAN = 1, so the prescan acquires those 4
-      (unsaturated, unrotated: the strongest signal of the scan) and stops after them,
-      instead of playing the first offset's whole train. The pislquant TRs of every offset
-      are kept for identical magnetization history and are DUMMYSCAN.
+  D8  No pislquant TRs. continuous_spiral.py writes 4 per offset for GE (exc + unrotated
+      readout, no saturation); here every offset starts straight with its saturated train,
+      as on Siemens (pislquant = 0), and the RF spoiling phase starts at 0 on each offset's
+      first real TR, as on Siemens. pulserver's auto-prescan sets the receive gain on the
+      scan's own readouts: every readout but the first offset's first PRESCAN_TRS (4) real
+      TRs carries NOPRESCAN = 1, so prescan plays those 4 TRs (75 ppm saturation on tables
+      0-3, near M0) and stops. Without it, prescan calibrates on the first repetition, which
+      pulserver detects as a whole offset (the recovery delay breaks the 6-block TR period,
+      so TRSize cannot declare it), and plays the first offset's whole train. NOPRESCAN acts
+      on prescan only; the scan is unchanged. No readout carries DUMMYSCAN.
   D9  The console sets what continuous_spiral.py hard-codes: fov, nx, slice thickness, flip,
       interleaves, b1p, tp, seq_dur (time per offset), the offset table, the recovery and
       the excitation. Defaults are its values. ADC dwell (10 us) is fixed, so the console
@@ -91,7 +95,8 @@ RF_SPOILING_INC = 117.0         # deg
 SAT_TIME_BW = 0.2
 SAT_APODIZATION = 0.5
 SAT_DELAY = 100e-6
-PISLQUANT = 4
+PISLQUANT = 0                   # D8: pulserver's prescan sets the gain; no dummy TRs
+PRESCAN_TRS = 4                 # D8: real TRs the gain prescan acquires (first offset only)
 FAT_PPM = -3.4
 GOLDEN_ANGLE = np.pi * (3 - np.sqrt(5))
 
@@ -344,16 +349,14 @@ def spiral_cest(system: pp.Opts | None = None, *,
     angles = np.mod(np.arange(n_trs) * GOLDEN_ANGLE, 2 * np.pi)
     rotations = [pp.make_rotation(float(a)) for a in angles]
 
-    calib_label = pp.make_label("TRID", "SET", 1)
     prep_label = pp.make_label("TRID", "SET", 2)
     exc_label = pp.make_label("TRID", "SET", 3)
     ro_label = pp.make_label("TRID", "SET", 4)
 
-    def set_labels(s, line, dummy):                 # make_pge3_protocol.py, on every ADC block
-        # NOPRESCAN (D8): only the first offset's pislquant readouts set the receive gain
+    def set_labels(s, line):                        # make_pge3_protocol.py, on every ADC block
+        # NOPRESCAN (D8): only the first offset's first PRESCAN_TRS real TRs set the receive gain
         return [pp.make_label("SET", "SET", s), pp.make_label("LIN", "SET", line),
-                pp.make_label("DUMMYSCAN", "SET", int(dummy)),
-                pp.make_label("NOPRESCAN", "SET", int(not (dummy and s == 0)))]
+                pp.make_label("NOPRESCAN", "SET", int(not (s == 0 and line < PRESCAN_TRS)))]
 
     seq = pp.Sequence(system)
     for s, offset_ppm in enumerate(offsets):
@@ -365,16 +368,6 @@ def spiral_cest(system: pp.Opts | None = None, *,
         sat_pulse.freq_offset = offset_ppm * freq
         rf_phase = 0.0
         rf_inc = 0.0
-        for _ in range(PISLQUANT):                  # receive-gain TRs (D8)
-            rf_exc.phase_offset = rf_phase / 180 * np.pi
-            adc.phase_offset = rf_phase / 180 * np.pi
-            seq.add_block(rf_exc, gz_exc, calib_label)
-            if gzr is not None:
-                seq.add_block(gzr, gzr_pad)
-            seq.add_block(gx_ro_ref, gy_ro_ref, adc, *set_labels(s, 0, True))
-            seq.add_block(gx_rew_ref, gy_rew_ref, gz_spoil)
-            rf_inc = divmod(rf_inc + RF_SPOILING_INC, 360.0)[1]
-            rf_phase = divmod(rf_phase + rf_inc, 360.0)[1]
         for line in range(n_trs):
             rf_exc.phase_offset = rf_phase / 180 * np.pi
             adc.phase_offset = rf_phase / 180 * np.pi
@@ -384,7 +377,7 @@ def spiral_cest(system: pp.Opts | None = None, *,
             if gzr is not None:
                 seq.add_block(gzr, gzr_pad)
             rot = rotations[line]
-            seq.add_block(rot, gx_ro_ref, gy_ro_ref, adc, ro_label, *set_labels(s, line, False))
+            seq.add_block(rot, gx_ro_ref, gy_ro_ref, adc, ro_label, *set_labels(s, line))
             seq.add_block(rot, gx_rew_ref, gy_rew_ref, gz_spoil)
             rf_inc = divmod(rf_inc + RF_SPOILING_INC, 360.0)[1]
             rf_phase = divmod(rf_phase + rf_inc, 360.0)[1]

@@ -444,7 +444,8 @@ def _estimate_bin_lipschitz(nufft_fwd, nufft_adj, smaps_t, omega_t, dcomp, im_si
 def xdgrasp_reconstruct_cine(kx_all, ky_all, valid_data, binned_indices, n_bins,
                               n_coils, im_size, pixel_size, nx, smaps,
                               n_iter=30, lambda_spatial=5e-6, lambda_temporal=1e-3,
-                              tv_inner_iter=10, wrap_temporal=True, lipschitz_iter=10):
+                              tv_inner_iter=10, wrap_temporal=True, lipschitz_iter=10,
+                              normalize=True, norm_percentile=99.0):
     """XD-GRASP-style joint reconstruction of all n_bins cardiac phases:
     per-bin data consistency (identical forward model to cg_sense_reconstruct_cine)
     coupled across bins by spatial + temporal TV regularization, solved by
@@ -458,6 +459,14 @@ def xdgrasp_reconstruct_cine(kx_all, ky_all, valid_data, binned_indices, n_bins,
     is the standard operator-splitting heuristic used throughout the
     compressed-sensing MRI literature for combined regularizers; it is not
     the exact proximal operator of the sum, but converges well in practice.
+
+    normalize: divide the data by a fixed scale before FISTA (the norm_percentile
+    of the density-compensated adjoint image over all bins) and multiply the result
+    back afterwards. The lambdas then act on data of unit scale, so the same
+    values mean the same regularization strength regardless of vendor, coil array
+    or receiver gain. The lambdas were tuned on unnormalized data: with
+    normalize=True they must be retuned once (expect lambda_new ~ lambda_old / scale;
+    the scale is printed).
     """
     nufft_fwd = tkbn.KbNufft(im_size=im_size)
     nufft_adj = tkbn.KbNufftAdjoint(im_size=im_size)
@@ -476,6 +485,21 @@ def xdgrasp_reconstruct_cine(kx_all, ky_all, valid_data, binned_indices, n_bins,
         dcomp = tkbn.calc_density_compensation_function(omega, im_size)
         omegas.append(omega); dcomps.append(dcomp); ys.append(y)
         print(f"  Bin {b}: {len(entries)} readouts, {kx_bin.size} samples")
+
+    # Data normalization: scale so the density-compensated adjoint image has its
+    # norm_percentile at 1. Applied to the data only; A, W and L are scale-free.
+    scale = 1.0
+    if normalize:
+        x_adj = torch.stack([
+            nufft_adj(dcomps[b] * ys[b], omegas[b], smaps=smaps_t)[0, 0]
+            for b in range(n_bins) if omegas[b] is not None
+        ])
+        scale = torch.quantile(x_adj.abs().flatten(), norm_percentile / 100).item()
+        if not np.isfinite(scale) or scale <= 0:
+            raise ValueError(f"XD-GRASP: bad normalization scale {scale}")
+        ys = [y / scale if y is not None else None for y in ys]
+        print(f"XD-GRASP: data normalized by {scale:.4g} "
+              f"({norm_percentile:g}th percentile of the adjoint image)")
 
     # Step size: 1/L, L = max over bins of the per-bin A^H W A spectral norm.
     L_bins = [
@@ -519,5 +543,5 @@ def xdgrasp_reconstruct_cine(kx_all, ky_all, valid_data, binned_indices, n_bins,
 
     stack = np.zeros((n_bins, nx, nx), dtype=np.float32)
     for b in range(n_bins):
-        stack[b, :, :] = np.rot90(x[b].abs().cpu().numpy(), k=3)
+        stack[b, :, :] = np.rot90(x[b].abs().cpu().numpy(), k=3) * scale
     return stack

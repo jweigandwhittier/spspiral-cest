@@ -49,9 +49,11 @@ Presets: `mtrasym`, `mtrasym_spspexc`, `mtrasym_binom_tematch`, `zspec`. Any oth
 `utils/spsp_exc.py` (copied beside it into `sequences/src/`) and standard pypulseq for every
 event, so with the same parameters every block equals the GE `.seq` files `continuous_spiral.py`
 writes (checked block by block with `verify/compare_ref.py`). The module docstring lists every
-difference (D1-D9); the main ones:
+difference (D1-D10); the main ones:
 
-* SPSP excitations at 110 (binomial, TBW 3.0) and 115 T/m/s (SLR), not 130: GE axes are 119.6.
+* No `pislquant` TRs: pulserver's auto-prescan sets the receive gain, so every offset starts
+  straight with its saturated train, as on Siemens. (`continuous_spiral.py` still writes 4 per
+  offset in its GE files, so `verify/compare_ref.py` now differs there.)
 * The 3-axis CEST spoiler is capped at the limit the scanner hands an oblique plane.
 * Rasters and dead times are the scanner's (the same values as `system_ge`).
 
@@ -99,7 +101,7 @@ segments). It adds:
 
 - labels on each ADC block: `SET` = offset index, `LIN` = TR index, `DUMMYSCAN` = 1 on the
   `pislquant` gain-calibration TRs (pulserver runs its own gain calibration, so these are
-  only dummy TRs now, and the recon drops them);
+  only dummy TRs now, and the recon drops them; server mode plays none);
 - a recovery delay before every offset but the first. The default, 12 s (5 × T1 of 2.4 s), is
   what the combined Siemens ZSPEC sequence uses. The `zspec` preset then takes about 25 min;
   each offset's 12 s train reaches steady state on its own, so `--recovery` can be shortened;
@@ -143,10 +145,12 @@ Not checked: a real scanner. Before scanning people:
 
 - **Software release.** The pge3 archives are built for MR30.1, MR30.2 and MR31.0 only, and
   the installer refuses any other release; check `getver` on each scanner.
-- **SPSP excitation on the MR750w.** `continuous_spiral.py` designs it at
-  `EXC_MAX_SLEW = 130 T/m/s`. The 750w limit (120 T/m/s) refuses it:
-  `bash pge3/check_virtual.sh <spspexc protocol> "" pge3/limits_mr750w.txt` shows the refusal.
-  Imported files are never redesigned, so on that scanner the SPSP pulse needs ≤ 120 T/m/s.
+- **SPSP excitation on the MR750w.** `continuous_spiral.py` now designs it as the plugin does,
+  on both vendors: binomial at 110 T/m/s and TBW 3.0, SLR at 115 T/m/s
+  (`EXC_MAX_SLEW_BY_MODE`), under the 750w's 120 T/m/s. Files written before that change used
+  130 T/m/s (binomial TBW 3.5), which the 750w refuses (imported files are never redesigned):
+  regenerate them. `bash pge3/check_virtual.sh <spspexc protocol> "" pge3/limits_mr750w.txt`
+  checks a file.
 - PNS, SAR, gradient heating and acoustics run on the scanner at predownload, against its
   own models. The virtual check covers amplitude, slew and timing only. Read the first
   scan's `psd.log` for `no PNS model` / `NOT FOUND`, as the pulserver manual says.

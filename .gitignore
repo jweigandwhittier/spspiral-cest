@@ -30,3 +30,10 @@ utils/.pge2_state.json
 /pge3/test_out/
 /pge3/check/
 /pge3/sequences/
+
+#iCloud files
+.git.nosync
+
+# Private coil data
+/coil_data/siemens/*
+/coil_data/ge/*

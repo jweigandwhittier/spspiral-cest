@@ -10,13 +10,13 @@ from utils import extract_raw
 #%% Step 1: Reconstruct image
 from utils import recon
 
-data_fn = '/Users/jonah/Documents/Vandsburger_Lab/spspiral-cest/data/raw/ge/Exam55415/Series15/ScanArchive_UCB3TMR_20261211_162826348.h5'
-seq_fn = '/Users/jonah/Documents/Vandsburger_Lab/spspiral-cest/sequences/ge/continuous_spiral_spsp_75p0_ppm_spspexc_ge.seq'
+data_fn = '/Volumes/JWW-BIC/meas_MID00045_FID63085_pulseq_test_gauss.dat'
+seq_fn = '/Volumes/JWW-BIC/continuous_spiral_gauss_75p0_ppm.seq'
 
 _, ksp, _, vendor = extract_raw.extract_kspace(data_fn)
 
 seq = extract_raw.load_seq(seq_fn)
-k_traj_adc, _, _, _, t_adc = seq.calculate_kspace(trajectory_delay=10e-6)
+k_traj_adc, _, _, _, t_adc = seq.calculate_kspace(trajectory_delay=0e-6)
 
 # Get nominal matrix size
 nx = seq.definitions['Nx']
@@ -48,3 +48,39 @@ import matplotlib.pyplot as plt
 fig, ax = plt.subplots()
 ax.imshow(image, cmap='gray')
 ax.axis('off')
+
+#%% Step 3: Fine off-resonance sweep (no delay), cropped
+import numpy as np
+import matplotlib.pyplot as plt
+
+# Trajectory and timing are independent of df -- compute once
+k, _, _, _, t = seq.calculate_kspace(trajectory_delay=0.0)
+kx_a, ky_a = recon.get_rotated_trajectory(seq, k, n_adc, n_trs, pislquant)
+kx_d, ky_d = kx_a[n_burnin:], ky_a[n_burnin:]
+
+t = t.reshape(-1, n_adc)[main_start : main_start + n_trs]
+t = (t - t[:, :1])[n_burnin:]                           # (n_trs - n_burnin, n_adc)
+
+def recon_df(df):
+    k_demod = ksp_burnin * np.exp(-2j * np.pi * df * t).T[:, :, None]   # (n_adc, n_trs, 1)
+    return recon.adjoint_nufft_from_traj(k_demod, kx_d, ky_d, nx, fov)
+
+def center_crop(img, size):
+    ny, nx_ = img.shape
+    size = int(min(size, ny, nx_))            # never larger than the image
+    y0, x0 = (ny - size) // 2, (nx_ - size) // 2
+    return img[y0:y0 + size, x0:x0 + size]
+
+crop = int(nx) // 2                              # middle half; 64 px for a 128 matrix
+
+dfs = np.arange(0, 151, 10)                # Hz; 16 values -> 4x4 grid
+n_side = int(np.ceil(np.sqrt(len(dfs))))
+
+fig, axs = plt.subplots(n_side, n_side, figsize=(3 * n_side, 3 * n_side))
+for ax, f in zip(axs.flat, dfs):
+    ax.imshow(center_crop(np.abs(recon_df(f)), crop), cmap='gray')
+    ax.set_title(f'{f:+.0f} Hz', fontsize=9)
+for ax in axs.flat:
+    ax.axis('off')
+plt.tight_layout()
+plt.show()
