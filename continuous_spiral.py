@@ -64,7 +64,7 @@ system_ge = pp.opts.Opts(
 # Sequence flags
 # ========================================== #
 # Flags for sequence writing
-FLAG_GE = False # Write sequence for GE?
+FLAG_GE = True # Write sequence for GE?
 FLAG_SIM = False # Also write a sequence for simulation with BMCTool?
 
 # ZSPEC: when True, ONLY the ZSPEC offsets are written (the offsets_ppm
@@ -74,7 +74,7 @@ FLAG_SIM = False # Also write a sequence for simulation with BMCTool?
 FLAG_ZSPEC = False
 
 # Site selection - drives conversion wait params + deployment locations, see prep_pge2.py
-SITE = "cb3t" # "site1" or "site2", edit this for your own sites (see prep_pge2_example.py)
+SITE = "mb3t" # "site1" or "site2", edit this for your own sites (see prep_pge2_example.py)
 FLAG_DEPLOY = True # Also generate/run the pge2 deploy script?
 
 # SPSP pulse flags

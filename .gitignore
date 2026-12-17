@@ -4,6 +4,7 @@
 
 # Site-specific scripts
 /utils/prep_pge2.py
+deploy*.sh
 
 # Data
 /data/raw/*

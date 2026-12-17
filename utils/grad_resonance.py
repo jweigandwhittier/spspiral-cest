@@ -289,7 +289,7 @@ class BandResult:
     equiv_amp_mTm: float       # equivalent sinusoid amplitude in band
     peak_grad_mTm: float       # peak |G| on that channel (for amplitude-gated bands)
     prominence: float          # equiv / median broadband level (150 Hz - max_frequency)
-    status: str                # 'OK' | 'WARN' | 'FAIL' | 'GATED'
+    status: str                # 'OK' | 'INFO' | 'GATED' | 'WARN' | 'FAIL'
 
 
 @dataclass
@@ -301,10 +301,15 @@ class ResonanceReport:
     spectra_mTm: Dict[str, np.ndarray]     # 'x','y','z','rss'
     orientation: str
     notes: List[str]
+    unit: str = "G/cm"                      # display unit: 'G/cm' or 'mT/m'
+
+    @property
+    def _scale(self) -> float:
+        return 1.0 / GCM_TO_MTM if self.unit == "G/cm" else 1.0
 
     @property
     def worst(self) -> str:
-        order = {"OK": 0, "GATED": 0, "WARN": 1, "FAIL": 2}
+        order = {"OK": 0, "GATED": 0, "INFO": 0, "WARN": 1, "FAIL": 2}
         return max((r.status for r in self.results), key=lambda s: order[s], default="OK")
 
     @property
@@ -317,13 +322,13 @@ class ResonanceReport:
         for n in self.notes:
             lines.append(f"[resonance]   NOTE: {n}")
         lines.append(f"[resonance]   {'kind':<10} {'axis':<4} {'band [Hz]':>14} {'from':<26} "
-                     f"{'peak@Hz':>8} {'equiv mT/m':>10} {'x floor':>7} {'status':>6}")
+                     f"{'peak@Hz':>8} {'equiv ' + self.unit:>10} {'x floor':>7} {'status':>6}")
         for r in sorted(self.results, key=lambda r: (r.band.kind, r.band.axis or "-", r.band.f_lo)):
             b = r.band
             lines.append(
                 f"[resonance]   {b.kind:<10} {(b.axis or 'all').upper():<4} "
                 f"{b.f_lo:6.0f}-{b.f_hi:<6.0f} {b.raw:<26.26} "
-                f"{r.peak_freq:8.0f} {r.equiv_amp_mTm:10.2f} {r.prominence:7.1f} {r.status:>6}")
+                f"{r.peak_freq:8.0f} {r.equiv_amp_mTm * self._scale:10.2f} {r.prominence:7.1f} {r.status:>6}")
         return "\n".join(lines)
 
     def plot(self, ax=None, title: Optional[str] = None):
@@ -332,19 +337,19 @@ class ResonanceReport:
             _, ax = plt.subplots(figsize=(9, 4))
         f = self.frequencies
         for k, c in zip(("x", "y", "z"), ("C0", "C1", "C2")):
-            ax.plot(f, self.spectra_mTm[k], c, lw=0.8, label=k)
-        ax.plot(f, self.spectra_mTm["rss"], "k", lw=1.2, label="rss")
-        colors = {"OK": "0.85", "GATED": "0.85", "WARN": "orange", "FAIL": "red"}
+            ax.plot(f, self.spectra_mTm[k] * self._scale, c, lw=0.8, label=k)
+        ax.plot(f, self.spectra_mTm["rss"] * self._scale, "k", lw=1.2, label="rss")
+        colors = {"OK": "0.85", "GATED": "0.85", "INFO": "skyblue", "WARN": "orange", "FAIL": "red"}
         seen = set()
         for r in self.results:
             key = (r.band.f_lo, r.band.f_hi)
-            if key in seen and r.status in ("OK", "GATED"):
+            if key in seen and r.status in ("OK", "GATED", "INFO"):
                 continue
             seen.add(key)
             ax.axvspan(r.band.f_lo, r.band.f_hi, color=colors[r.status], alpha=0.35, lw=0,
                        hatch=None if r.band.kind == "mechanical" else "//")
         ax.set_xlabel("Frequency [Hz]")
-        ax.set_ylabel("Equivalent sinusoid amplitude [mT/m]")
+        ax.set_ylabel(f"Equivalent sinusoid amplitude [{self.unit}]")
         ax.set_title(title or f"Gradient spectrum vs {self.vendor} {self.coil.upper()} "
                               f"forbidden bands ({self.worst})")
         ax.legend(loc="upper right")
@@ -374,7 +379,7 @@ def check_gradient_resonances(
     max_frequency: float = 2000,
     warn_mTm: float = 2.0,
     fail_mTm: float = 5.0,
-    acoustic_fail: bool = False,
+    acoustic: str = "info",
 ) -> ResonanceReport:
     """
     Check a pp.Sequence's gradient spectrum against coil lock-out bands.
@@ -385,13 +390,17 @@ def check_gradient_resonances(
           else WARN/OK by warn_mTm.
       Mechanical, G_th == 0 (always locked out by GE):
           FAIL if equiv >= fail_mTm, WARN if >= warn_mTm, else OK.
-      Acoustic (noise, not hardware): WARN at most, unless acoustic_fail.
+      Acoustic (noise, not hardware; GE's limits are bSSFP/SWAN TR/ESP bounds):
+          flagged at >= warn_mTm as INFO (default; does not affect the overall
+          status), or as WARN / FAIL (>= fail_mTm) with acoustic='warn' / 'fail'.
     warn_mTm / fail_mTm are judgement thresholds, not GE values. Spirals are
     broadband (~1-2 mT/m floor here), so the 'x floor' column (in-band peak /
     median level above 150 Hz) shows whether a band is a hot spot or just floor.
     Amplitude gating uses peak |G| over the whole time range (spoilers
     included), which is stricter than GE gating on the EPI readout amplitude.
     """
+    if acoustic not in ("info", "warn", "fail"):
+        raise ValueError("acoustic must be 'info', 'warn' or 'fail'")
     if orientation not in ("any", "logical"):
         raise ValueError("orientation must be 'any' or 'logical'")
 
@@ -440,8 +449,10 @@ def check_gradient_resonances(
 
             if b.kind == "acoustic":
                 status = "OK"
-                if eq >= (fail_mTm if acoustic_fail else warn_mTm):
-                    status = "FAIL" if acoustic_fail else "WARN"
+                if acoustic == "fail" and eq >= fail_mTm:
+                    status = "FAIL"
+                elif eq >= warn_mTm:
+                    status = {"info": "INFO", "warn": "WARN", "fail": "WARN"}[acoustic]
             elif b.amp_thresh_mTm > 0:
                 if peak_g[ch] < b.amp_thresh_mTm:
                     status = "GATED"
@@ -467,7 +478,7 @@ def check_gradient_resonances(
 
 def check_and_report(seq, coil: Optional[str] = None, coil_data_dir="coil_data/ge",
                      asc_file=None, plot: bool = False, save_plot: Optional[str] = None,
-                     **kwargs) -> ResonanceReport:
+                     unit: str = "G/cm", **kwargs) -> ResonanceReport:
     """
     Load limits, run the check, print the summary, optionally plot/save.
     GE: pass `coil` (e.g. 'hrmw'). Siemens: pass `asc_file` (gradient-system .asc).
@@ -478,7 +489,10 @@ def check_and_report(seq, coil: Optional[str] = None, coil_data_dir="coil_data/g
         limits = load_ge_coil_limits(coil, coil_data_dir)
     else:
         raise ValueError("Pass coil= (GE) or asc_file= (Siemens).")
+    if unit not in ("G/cm", "mT/m"):
+        raise ValueError("unit must be 'G/cm' or 'mT/m'")
     rep = check_gradient_resonances(seq, limits, **kwargs)
+    rep.unit = unit  # display only; thresholds (warn_mTm, fail_mTm) stay in mT/m
     print(rep.summary())
     if plot or save_plot:
         import matplotlib.pyplot as plt

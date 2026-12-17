@@ -48,14 +48,16 @@ Read GE `.seq` files with the GE rasters (`grad_raster_time=4e-6`, etc.).
 
 ## Reading the report
 
-- **equiv mT/m**: in-band spectral peak, as the amplitude of a steady sinusoid
-  that would give the same spectral line.
+- **equiv G/cm**: in-band spectral peak, as the amplitude of a steady sinusoid
+  that would give the same spectral line. In G/cm, so it compares directly with
+  GE's `>x G/cm` thresholds (`unit="mT/m"` to switch; 1 G/cm = 10 mT/m).
 - **x floor**: that value divided by the median level above 150 Hz. About 1 means
   the band just sits on the background level; well above 1 means there's a real peak in the band.
-- **status**: `FAIL` at ≥ 5 mT/m, or at GE's own threshold for bands that have
-  one (`>x G/cm`); `WARN` at ≥ 2 mT/m; `GATED` if the sequence never reaches
-  GE's threshold. The 2/5 mT/m values are judgement calls (`warn_mTm`, `fail_mTm`).
-  Acoustic (noise) bands only ever `WARN`.
+- **status**: `FAIL` at ≥ 0.5 G/cm, or at GE's own threshold for bands that have
+  one (`>x G/cm`); `WARN` at ≥ 0.2 G/cm; `GATED` if the sequence never reaches
+  GE's threshold. The 0.2/0.5 G/cm values are judgement calls (set in mT/m: `warn_mTm=2`, `fail_mTm=5`).
+  Acoustic (noise) bands are reported as `INFO` and don't affect the overall
+  status (`acoustic="warn"` or `"fail"` to change that).
 
 The default check compares the combined x/y/z spectrum against all axes' bands,
 so it holds for any slice orientation.
